@@ -30,6 +30,13 @@ select{max-width:46vw}
     <button class="blue" id="blue" aria-label="blue button"></button>
     <button id="go">line in</button>
     <button id="tab" hidden>tab audio</button>
+    <button id="song">song file</button>
+    <input id="songf" type="file" accept="audio/*,.mp3,.m4a,.wav,.aac,.flac,.ogg" hidden>
+  </div>
+  <div class="row" id="songrow" hidden>
+    <button id="songplay">pause</button>
+    <input id="seek" type="range" min="0" max="1000" value="0" style="flex:1;min-width:160px" aria-label="position in the song">
+    <span id="songt" style="color:var(--dim);font-size:13px;min-width:4.5em">0:00</span>
     <select id="inp" aria-label="input" hidden></select>
   </div>
   <div id="msg"></div>
@@ -113,6 +120,7 @@ class BK extends AudioWorkletProcessor {
 registerProcessor('bk', BK);`;
 
 async function openInput(id) {
+  if (typeof songSrc !== 'undefined' && songSrc) songStop();
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: id ? { exact: id } : undefined, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2 } });
   if (srcNode) srcNode.disconnect();
@@ -131,6 +139,7 @@ let tabOn = false;
 async function openTab() {
   const s = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: true }, preferCurrentTab: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'include', systemAudio: 'include' });
   s.getVideoTracks().forEach(t => t.stop());
+  if (songSrc) songStop();
   if (!s.getAudioTracks().length) { msg('No sound came with that. Pick a Chrome tab and tick "Also share tab audio".'); return false; }
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = s;
@@ -186,6 +195,35 @@ $('#tab').addEventListener('click', async () => {
     msg(window.isSecureContext ? 'Tab audio was refused: ' + e.message : 'Tab audio needs this page opened from its https address.');
   }
 });
+/* Song file: play a song from the phone through bashkit, so the ear hears it and grab can take the part you want. */
+let songBuf = null, songSrc = null, songAt = 0, songT0 = 0, songOn = false;
+const fmt = t => (t / 60 | 0) + ':' + String(t % 60 | 0).padStart(2, '0');
+function songStop() { if (songSrc) { try { songSrc.stop(); } catch (e) {} songSrc.disconnect(); songSrc = null; } if (songOn) songAt += ac.currentTime - songT0; songOn = false; $('#songplay').textContent = 'play'; }
+function songPlay() {
+  songStop(); if (songAt >= songBuf.duration) songAt = 0;
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } if (srcNode) { srcNode.disconnect(); srcNode = null; }
+  songSrc = ac.createBufferSource(); songSrc.buffer = songBuf; songSrc.connect(worklet || fallback);
+  songSrc.start(0, songAt); songT0 = ac.currentTime; songOn = true; $('#songplay').textContent = 'pause';
+  songSrc.onended = () => { if (songSrc && ac.currentTime - songT0 + songAt >= songBuf.duration - 0.05) { songOn = false; songAt = 0; $('#songplay').textContent = 'play'; } };
+}
+setInterval(() => { if (!songBuf) return; const t = songOn ? songAt + ac.currentTime - songT0 : songAt;
+  if (!seeking) $('#seek').value = Math.min(1000, t / songBuf.duration * 1000); $('#songt').textContent = fmt(t) + ' / ' + fmt(songBuf.duration); }, 250);
+let seeking = false;
+$('#song').addEventListener('click', () => $('#songf').click());
+$('#songf').addEventListener('change', async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    if (!ac) { await start(false); $('#go').textContent = 'stop'; } else if (ac.state !== 'running') await ac.resume();
+    msg('Opening ' + f.name + '...');
+    const raw = await f.arrayBuffer();
+    songBuf = await new Promise((ok, no) => { const p = ac.decodeAudioData(raw, ok, no); if (p && p.then) p.then(ok, no); });
+    songAt = 0; $('#songrow').hidden = false; songPlay();
+    msg('Playing through bashkit. At the line you want: PADS > grab 2 or 4 (or 8 s).');
+  } catch (err) { msg('That file would not open: ' + (err && err.message || err)); }
+});
+$('#songplay').addEventListener('click', () => { if (!songBuf) return; songOn ? songStop() : songPlay(); });
+$('#seek').addEventListener('input', () => { seeking = true; });
+$('#seek').addEventListener('change', () => { seeking = false; if (!songBuf) return; const was = songOn; songStop(); songAt = $('#seek').value / 1000 * songBuf.duration; if (was) songPlay(); });
 $('#inp').addEventListener('change', e => openInput(e.target.value).catch(err => msg('That input would not open: ' + err.message)));
 
 WebAssembly.instantiate(bytes, {}).then(r => {
